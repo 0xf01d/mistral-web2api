@@ -1,0 +1,17 @@
+# Credentials must never enter the image: data/ holds session.json (a live
+# Le Chat session) and api_key.txt is the caller key. Both are mounted at
+# runtime from a Secret.
+data/
+api_key.txt
+.env
+.proxy
+cdp/
+
+.git/
+.github/
+README*
+CONTRIBUTING.md
+examples/
+__pycache__/
+*.pyc
+.venv/
