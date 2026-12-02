@@ -35,8 +35,12 @@ os.chmod(jar, 0o600)
 
 
 def curl(url, data_dict=None, extra_headers=None):
-    cmd = ['curl', '-s', '-x', PROXY, '--max-time', '30',
+    cmd = ['curl', '-s', '--max-time', '30',
            '-b', jar, '-c', jar, '-D', '-', '-o', '/tmp/kbody.tmp', url]
+    # Only pass -x when a proxy is actually configured: subprocess rejects a
+    # None in argv, which is what an unset https_proxy produced.
+    if PROXY:
+        cmd[3:3] = ['-x', PROXY]
     if extra_headers:
         for h in extra_headers:
             cmd += ['-H', h]

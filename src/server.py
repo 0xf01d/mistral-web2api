@@ -20,11 +20,21 @@ app = FastAPI(title='mistral-web2api')
 
 
 def get_api_key():
+    # A container filesystem is usually read-only, so the upstream habit of
+    # writing api_key.txt next to the source cannot be relied on: an explicit
+    # key from the environment wins, then a mounted file, then a generated one
+    # (which only works on a writable volume).
+    env_key = os.environ.get('WEB2API_API_KEY', '').strip()
+    if env_key:
+        return env_key
     if not os.path.exists(API_KEY_PATH):
         key = 'sk-' + secrets.token_hex(16)
-        with open(API_KEY_PATH, 'w') as f:
-            f.write(key)
-        os.chmod(API_KEY_PATH, 0o600)
+        try:
+            with open(API_KEY_PATH, 'w') as f:
+                f.write(key)
+            os.chmod(API_KEY_PATH, 0o600)
+        except OSError:
+            return key
         return key
     with open(API_KEY_PATH) as f:
         return f.read().strip()
