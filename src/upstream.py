@@ -1,5 +1,13 @@
-"""Mistral 网页版 API 客户端：调 /api/chat，解析 tRPC SSE，产出文本流。"""
+"""Mistral Le Chat web client: call /api/chat, parse the tRPC patch stream.
+
+The stream does not send text: it sends JSON-patch operations against a
+document ({"op":"add","path":"/contentChunks/3","value":{...}},
+{"op":"append","path":"/contentChunks/3/text","value":"Hel"}). A parser that
+only understands "replace /contentChunks" keeps one fragment of the answer and
+drops the rest, so the reply comes back truncated.
+"""
 import json
+import os
 import random
 import string
 from datetime import datetime
@@ -16,32 +24,43 @@ def _rand_id(n=8):
     return ''.join(random.choices(string.ascii_lowercase + string.digits, k=n))
 
 
+# What the web app sends. With an empty list the server answers as a plain
+# chatbot: no image generation, no search, no code interpreter, no tools.
+FEATURES = [
+    'beta-code-interpreter',
+    'beta-imagegen',
+    'beta-trampoline',
+    'beta-websearch',
+    'agentic-harness',
+]
+
+
 def build_body(prompt_text, model=UPSTREAM_MODEL):
     today = datetime.now().strftime('%Y-%m-%d')
     return {
         'content': [{'type': 'text', 'text': prompt_text}],
         'mode': 'create',
-        'productType': 'work',  # "chat" 已下线，必须用 "work"
-        'model': model,
+        'productType': 'work',  # "chat" is gone upstream
+        'modelConfig': {'model_alias': model, 'reasoning_effort': 'high'},
         'stableAnonymousIdentifier': _rand_id(6),
-        'features': [],
+        'features': FEATURES,
         'incognito': False,
         'files': [],
         'clientPromptData': {
             'currentDate': today,
-            'userTimezone': 'T+08:00 (Asia/Shanghai)',
+            'userTimezone': 'T+01:00 (Europe/Amsterdam)',
         },
         'disabledFeatures': [],
     }
 
 
 def messages_to_prompt(messages):
-    """OpenAI messages -> 单段 prompt 文本（system 前置，role 标注）。"""
+    """OpenAI messages -> one prompt string (system first, roles labelled)."""
     parts = []
     for m in messages:
         role = m.get('role', 'user')
         content = m.get('content', '')
-        if isinstance(content, list):  # 多模态：只取文本
+        if isinstance(content, list):
             content = ' '.join(
                 p.get('text', '') for p in content if p.get('type') == 'text')
         if role == 'system':
@@ -56,11 +75,119 @@ def messages_to_prompt(messages):
 class RateLimited(Exception):
     def __init__(self, retry_after):
         self.retry_after = retry_after
-        super().__init__(f'上游限流，需等待约 {retry_after // 60} 分钟')
+        super().__init__(f'upstream rate limited, wait ~{retry_after // 60} min')
+
+
+class Turn:
+    """The document the patches are applied to, plus what is worth emitting."""
+
+    def __init__(self):
+        self.chunks = {}          # index -> chunk dict
+        self.emitted = ''         # text already handed to the client
+        self.images = []
+        self.tools = []
+
+    # -- patch application -------------------------------------------------
+    def apply(self, patches):
+        for p in patches or []:
+            if not isinstance(p, dict):
+                continue
+            op = p.get('op')
+            path = p.get('path') or ''
+            val = p.get('value')
+            parts = [x for x in path.split('/') if x]
+            if not parts or parts[0] != 'contentChunks':
+                continue
+            if len(parts) == 1:
+                if isinstance(val, list):
+                    self.chunks = {i: c for i, c in enumerate(val)
+                                   if isinstance(c, dict)}
+                continue
+            try:
+                idx = int(parts[1])
+            except ValueError:
+                continue
+            if len(parts) == 2:
+                if op == 'add' and isinstance(val, dict):
+                    self.chunks[idx] = val
+                elif op == 'remove':
+                    self.chunks.pop(idx, None)
+                elif op == 'replace' and isinstance(val, dict):
+                    self.chunks[idx] = val
+                continue
+            self._patch_nested(self.chunks.setdefault(idx, {}),
+                               parts[2:], op, val)
+
+    def _patch_nested(self, node, parts, op, val):
+        """Apply one patch at an arbitrary depth.
+
+        Paths like /contentChunks/0/_context/endTime carry a value that must
+        land *inside* _context: writing it at the _context key itself replaces
+        the object with an integer and loses the field the parser reads.
+        """
+        key = parts[0]
+        if len(parts) == 1:
+            if op == 'append' and isinstance(val, str):
+                node[key] = node.get(key, '') + val
+            elif op in ('add', 'replace'):
+                node[key] = val
+            elif op == 'remove':
+                node.pop(key, None)
+            return
+        child = node.get(key)
+        if not isinstance(child, dict):
+            if op == 'remove':
+                return
+            child = {}
+            node[key] = child
+        self._patch_nested(child, parts[1:], op, val)
+
+    # -- what came out -----------------------------------------------------
+    @staticmethod
+    def _reasoning(chunk):
+        ctx = chunk.get('_context')
+        return isinstance(ctx, dict) and ctx.get('type') == 'reasoning'
+
+    def text(self):
+        """The answer only: reasoning chunks are the model thinking aloud."""
+        return ''.join(str(self.chunks[i].get('text') or '')
+                       for i in sorted(self.chunks)
+                       if isinstance(self.chunks[i], dict)
+                       and not self._reasoning(self.chunks[i]))
+
+    def harvest(self):
+        """Collect images and tool calls once, as they appear."""
+        for i in sorted(self.chunks):
+            c = self.chunks[i]
+            if not isinstance(c, dict) or self._reasoning(c):
+                continue
+            if c.get('type') == 'image_url':
+                url = c.get('imageUrl')
+                if url and url not in self.images:
+                    self.images.append(url)
+            elif c.get('type') in ('tool_call', 'mcp'):
+                name = c.get('name')
+                if name and name not in [t.get('name') for t in self.tools]:
+                    self.tools.append({'name': name,
+                                       'type': c.get('type'),
+                                       'arguments': c.get('publicArguments')})
+
+    def delta(self):
+        """New text since the last call. Assumes text only grows."""
+        full = self.text()
+        if full.startswith(self.emitted):
+            out = full[len(self.emitted):]
+        else:
+            out = ''            # the document was rewritten; non-stream gets it at the end
+        self.emitted = full
+        return out
+
+    def full(self):
+        return self.text()
 
 
 def parse_sse_line(line):
-    """解析一行 `<n>:<json>`，返回 (text_delta, done)。限流则抛 RateLimited。"""
+    """One "<n>:<json>" line -> (payload dict or None, done bool)."""
     line = line.strip()
     if not line or ':' not in line:
         return None, False
@@ -69,36 +196,21 @@ def parse_sse_line(line):
     except Exception:
         return None, False
     if payload is None:
-        # "8:null" 结束标记
-        return None, True
-    # 限流：6:{"message":"Message rate limit reached",...,"retryAfterSeconds":7905}
+        return None, True          # "8:null"
     if isinstance(payload, dict) and payload.get('category') == 'rate_limit':
         raise RateLimited(payload.get('retryAfterSeconds', 0))
     data = payload.get('json')
-    if data is None:
-        return None, False
     if not isinstance(data, dict):
         return None, False
-    for p in data.get('patches') or []:
-        path = p.get('path', '')
-        op = p.get('op', '')
-        val = p.get('value')
-        # 短回复：replace /contentChunks，value 是 [{"type":"text","text":"..."}]
-        if path == '/contentChunks' and isinstance(val, list):
-            txt = ''.join(i.get('text', '') for i in val
-                          if isinstance(i, dict) and i.get('type') == 'text')
-            if txt:
-                return ('[FULL]' + txt), False
-        if op == 'append' and path.startswith('/contentChunks'):
-            if isinstance(val, str):
-                return val, False
-        if path == '/content' and isinstance(val, str):
-            return ('[FULL]' + val), False
-    return None, False
+    return data, False
 
 
 async def chat_stream(prompt_text, model=UPSTREAM_MODEL):
-    """异步生成器：yield 文本增量。"""
+    """Async generator of ('TEXT', str) / ('IMAGE', url) / ('TOOLS', list).
+
+    Always ends with exactly one ('FULL', text) carrying the whole answer, so
+    callers that do not stream do not need their own assembly.
+    """
     cookie_header, csrf = load_session()
     headers = {
         'Content-Type': 'application/json',
@@ -111,28 +223,44 @@ async def chat_stream(prompt_text, model=UPSTREAM_MODEL):
     }
     if csrf:
         headers['X-CSRFTOKEN'] = csrf
-    proxy = __import__('os').environ.get('https_proxy') or __import__('os').environ.get('HTTPS_PROXY')
-    async with httpx.AsyncClient(proxy=proxy, timeout=120) as client:
+    proxy = (os.environ.get('https_proxy')
+             or os.environ.get('HTTPS_PROXY'))
+    turn = Turn()
+    seen_images = 0
+    async with httpx.AsyncClient(proxy=proxy, timeout=180) as client:
         async with client.stream('POST', CHAT_URL,
                                  json=build_body(prompt_text, model),
                                  headers=headers) as resp:
             if resp.status_code == 401:
-                raise RuntimeError('上游返回 401，会话可能过期，请重跑 cdp/kratos-login.py')
+                raise RuntimeError('upstream 401: the web session expired')
             resp.raise_for_status()
             buf = ''
-            async for chunk in resp.aiter_text():
-                buf += chunk
+            done = False
+            async for piece in resp.aiter_text():
+                buf += piece
                 while '\n' in buf:
                     line, buf = buf.split('\n', 1)
-                    delta, done = parse_sse_line(line)
-                    if delta:
-                        if delta.startswith('[FULL]'):
-                            yield ('FULL', delta[6:])
-                        else:
-                            yield ('DELTA', delta)
-                    if done:
-                        return
+                    data, done = parse_sse_line(line)
+                    if data is None:
+                        continue
+                    turn.apply(data.get('patches'))
+                    out = turn.delta()
+                    if out:
+                        yield ('TEXT', out)
+                    turn.harvest()
+                    while seen_images < len(turn.images):
+                        yield ('IMAGE', turn.images[seen_images])
+                        seen_images += 1
+                if done:
+                    break
             if buf.strip():
-                delta, _ = parse_sse_line(buf)
-                if delta:
-                    yield ('DELTA', delta[6:] if delta.startswith('[FULL]') else delta)
+                data, _ = parse_sse_line(buf)
+                if data is not None:
+                    turn.apply(data.get('patches'))
+                    out = turn.delta()
+                    if out:
+                        yield ('TEXT', out)
+                    turn.harvest()
+    if turn.tools:
+        yield ('TOOLS', turn.tools)
+    yield ('FULL', turn.full())

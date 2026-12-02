@@ -94,11 +94,12 @@ async def chat_completions(request: Request, authorization: str = Header('')):
     if not stream:
         full_text = ''
         try:
+            images = []
             async for kind, text in upstream.chat_stream(prompt):
                 if kind == 'FULL':
                     full_text = text
-                    break
-                full_text += text
+                elif kind == 'IMAGE':
+                    images.append(text)
         except SessionExpired as e:
             raise HTTPException(401, str(e))
         except RateLimited as e:
@@ -106,12 +107,18 @@ async def chat_completions(request: Request, authorization: str = Header('')):
                                 headers={'Retry-After': str(e.retry_after)})
         except Exception as e:
             raise HTTPException(502, f'上游调用失败: {e}')
+        message = {'role': 'assistant', 'content': full_text}
+        if images:
+            # the web UI answers an image request with an image and no prose:
+            # keep the url where a client can find it instead of dropping it
+            message['images'] = [{'type': 'image_url',
+                                  'image_url': {'url': u}} for u in images]
         return {
             'id': cid, 'object': 'chat.completion',
             'created': int(time.time()), 'model': model,
             'choices': [{
                 'index': 0,
-                'message': {'role': 'assistant', 'content': full_text},
+                'message': message,
                 'finish_reason': 'stop',
             }],
             'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
@@ -123,13 +130,14 @@ async def chat_completions(request: Request, authorization: str = Header('')):
         try:
             async for kind, text in upstream.chat_stream(prompt):
                 if kind == 'FULL':
-                    if yielded_any:
-                        break  # 已有增量，全文跳过防重复
-                    for piece in text.replace('\n\n', '\n').split('\n'):
-                        if piece:
-                            yield _openai_chunk(cid, model, delta={'content': piece + '\n'})
-                            yielded_any = True
+                    if not yielded_any and text:
+                        yield _openai_chunk(cid, model, delta={'content': text})
+                        yielded_any = True
                     break
+                if kind == 'IMAGE':
+                    yield _openai_chunk(cid, model, delta={'images': [
+                        {'type': 'image_url', 'image_url': {'url': text}}]})
+                    continue
                 yield _openai_chunk(cid, model, delta={'content': text})
                 yielded_any = True
         except SessionExpired as e:
