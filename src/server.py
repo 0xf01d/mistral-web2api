@@ -16,6 +16,61 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 API_KEY_PATH = os.path.join(BASE_DIR, 'api_key.txt')
 MODEL_ID = 'mistral-large-latest'
 
+# Which Le Chat chat an OpenAI conversation is, keyed by its opening message.
+# The OpenAI request carries the whole transcript every turn, so the only
+# stable identity a stateless client gives us is how the conversation started.
+# Bounded: this is a convenience, not a database.
+_CHATS = {}
+_CHATS_MAX = 512
+
+
+def _conversation_key(messages):
+    for m in messages:
+        if m.get('role') == 'user':
+            content = m.get('content', '')
+            if isinstance(content, list):
+                content = ' '.join(p.get('text', '') for p in content
+                                   if isinstance(p, dict))
+            return str(content)[:400]
+    return ''
+
+
+def _text_of(content):
+    if isinstance(content, list):
+        return ' '.join(p.get('text', '') for p in content
+                        if isinstance(p, dict) and p.get('type') == 'text')
+    return str(content or '')
+
+
+def _plan(messages):
+    """What to send upstream: (prompt, chat_id).
+
+    Continuing a known chat means sending only the new user turn as an
+    append: the model already has the earlier ones. Anything else sends the
+    whole transcript as a new chat, which is also the fallback when the
+    mapping was lost (restart, eviction).
+    """
+    if messages and messages[-1].get('role') == 'user':
+        chat_id = _CHATS.get(_conversation_key(messages))
+        if chat_id:
+            return _text_of(messages[-1].get('content')), chat_id
+    return upstream.messages_to_prompt(messages), None
+
+
+def _chat_for(messages):
+    return _CHATS.get(_conversation_key(messages))
+
+
+def _remember_chat(messages, chat_id):
+    if not chat_id:
+        return
+    key = _conversation_key(messages)
+    if not key:
+        return
+    if len(_CHATS) >= _CHATS_MAX:
+        _CHATS.pop(next(iter(_CHATS)))
+    _CHATS[key] = chat_id
+
 app = FastAPI(title='mistral-web2api')
 
 
@@ -88,18 +143,21 @@ async def chat_completions(request: Request, authorization: str = Header('')):
         raise HTTPException(400, 'messages 为空')
     stream = bool(body.get('stream', False))
     model = body.get('model', MODEL_ID)
-    prompt = upstream.messages_to_prompt(messages)
+    prompt, chat_id = _plan(messages)
     cid = 'chatcmpl-' + uuid.uuid4().hex[:12]
 
     if not stream:
         full_text = ''
         try:
             images = []
-            async for kind, text in upstream.chat_stream(prompt):
+            async for kind, text in upstream.chat_stream(prompt, model,
+                                                         chat_id):
                 if kind == 'FULL':
                     full_text = text
                 elif kind == 'IMAGE':
                     images.append(text)
+                elif kind == 'CHAT_ID':
+                    _remember_chat(messages, text)
         except SessionExpired as e:
             raise HTTPException(401, str(e))
         except RateLimited as e:
@@ -128,7 +186,11 @@ async def chat_completions(request: Request, authorization: str = Header('')):
         yield _openai_chunk(cid, model, delta={'role': 'assistant'})
         yielded_any = False
         try:
-            async for kind, text in upstream.chat_stream(prompt):
+            async for kind, text in upstream.chat_stream(prompt, model,
+                                                         chat_id):
+                if kind == 'CHAT_ID':
+                    _remember_chat(messages, text)
+                    continue
                 if kind == 'FULL':
                     if not yielded_any and text:
                         yield _openai_chunk(cid, model, delta={'content': text})

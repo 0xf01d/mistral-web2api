@@ -10,11 +10,12 @@ import json
 import os
 import random
 import string
+import uuid
 from datetime import datetime
 
 import httpx
 
-from .session import load_session
+from . import session as session_store
 
 CHAT_URL = 'https://chat.mistral.ai/api/chat'
 UPSTREAM_MODEL = 'mistral-large-latest'
@@ -35,11 +36,17 @@ FEATURES = [
 ]
 
 
-def build_body(prompt_text, model=UPSTREAM_MODEL):
+def build_body(prompt_text, model=UPSTREAM_MODEL, chat_id=None):
+    """The first turn creates a chat; later turns append to it.
+
+    The web app sends `mode: append` with the chatId and a fresh messageId
+    when the conversation continues, and the model sees its own earlier turns
+    instead of a re-serialised transcript.
+    """
     today = datetime.now().strftime('%Y-%m-%d')
-    return {
+    body = {
         'content': [{'type': 'text', 'text': prompt_text}],
-        'mode': 'create',
+        'mode': 'append' if chat_id else 'create',
         'productType': 'work',  # "chat" is gone upstream
         'modelConfig': {'model_alias': model, 'reasoning_effort': 'high'},
         'stableAnonymousIdentifier': _rand_id(6),
@@ -52,6 +59,19 @@ def build_body(prompt_text, model=UPSTREAM_MODEL):
         },
         'disabledFeatures': [],
     }
+    if chat_id:
+        # appending needs the same body under different keys: the browser
+        # sends messageInput/messageFiles/messageId, not content/files
+        body.pop('content')
+        body.pop('files')
+        body.pop('productType')
+        body.pop('incognito')
+        body['chatId'] = chat_id
+        body['messageInput'] = [{'type': 'text', 'text': prompt_text}]
+        body['messageFiles'] = []
+        body['messageId'] = str(uuid.uuid4())
+        body['preventFeaturesAndIntegrationsPersistence'] = False
+    return body
 
 
 def messages_to_prompt(messages):
@@ -205,32 +225,44 @@ def parse_sse_line(line):
     return data, False
 
 
-async def chat_stream(prompt_text, model=UPSTREAM_MODEL):
+def _chat_id_from(data):
+    """The bootstrap event carries the id of the chat just created."""
+    chat = data.get('chat')
+    if isinstance(chat, dict) and chat.get('id'):
+        return chat['id']
+    return None
+
+
+async def chat_stream(prompt_text, model=UPSTREAM_MODEL, chat_id=None):
     """Async generator of ('TEXT', str) / ('IMAGE', url) / ('TOOLS', list).
 
     Always ends with exactly one ('FULL', text) carrying the whole answer, so
     callers that do not stream do not need their own assembly.
     """
-    cookie_header, csrf = load_session()
     headers = {
         'Content-Type': 'application/json',
-        'Cookie': cookie_header,
+        'Cookie': session_store.cookie_header(),
         'Origin': 'https://chat.mistral.ai',
         'Referer': 'https://chat.mistral.ai/chat',
         'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
                        'AppleWebKit/537.36 (KHTML, like Gecko) '
                        'Chrome/120.0 Safari/537.36'),
     }
+    csrf = session_store.csrf()
     if csrf:
         headers['X-CSRFTOKEN'] = csrf
     proxy = (os.environ.get('https_proxy')
              or os.environ.get('HTTPS_PROXY'))
     turn = Turn()
     seen_images = 0
+    got_chat_id = None
     async with httpx.AsyncClient(proxy=proxy, timeout=180) as client:
         async with client.stream('POST', CHAT_URL,
-                                 json=build_body(prompt_text, model),
+                                 json=build_body(prompt_text, model, chat_id),
                                  headers=headers) as resp:
+            # Absorb before anything else: the rotation headers are what make
+            # the next request look like the same visitor.
+            session_store.absorb(resp.headers.get_list('set-cookie'))
             if resp.status_code == 401:
                 raise RuntimeError('upstream 401: the web session expired')
             resp.raise_for_status()
@@ -243,6 +275,9 @@ async def chat_stream(prompt_text, model=UPSTREAM_MODEL):
                     data, done = parse_sse_line(line)
                     if data is None:
                         continue
+                    new_id = _chat_id_from(data)
+                    if new_id and not got_chat_id:
+                        got_chat_id = new_id
                     turn.apply(data.get('patches'))
                     out = turn.delta()
                     if out:
@@ -263,4 +298,5 @@ async def chat_stream(prompt_text, model=UPSTREAM_MODEL):
                     turn.harvest()
     if turn.tools:
         yield ('TOOLS', turn.tools)
+    yield ('CHAT_ID', got_chat_id or chat_id or '')
     yield ('FULL', turn.full())
